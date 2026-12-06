@@ -445,3 +445,185 @@ fn yuv_follows_the_matrix_definition() {
         }
     }
 }
+
+fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let sum: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| u64::from((i32::from(*x) - i32::from(*y)).unsigned_abs()))
+        .sum();
+    sum as f64 / a.len() as f64
+}
+
+/// yuvutils-rs (jalur `accelerated` non-NEON, `ClipVid` §8.5) harus dekat
+/// dengan konverter skalar — dengan satu pengecualian prinsipil:
+/// chroma. Skalar mengambil piksel kiri-atas tiap blok 2x2, yuvutils
+/// merata-rata blok itu (seperti swscale/ffmpeg) — jadi pada konten
+/// frekuensi-tinggi (noise acak) Cb/Cr KEDUA jalur memang berbeda
+/// jauh, dan itu BUKAN regresi: yuvutils justru lebih dekat ke
+/// swscale (diukur di tes paritas `ClipVid`: Cb/Cr vs swscale 0,09/0,11
+/// vs skalar 0,29/0,32). Karena itu pada warna SOLID (sampling tidak
+/// berpengaruh) ambang yang dipakai < 1,5, bukan < 0,5: bobot integer
+/// skalar vs matriks eksak 15-bit yuvutils bisa berselisih 1 LSB pada
+/// warna jenuh (merah murni BT.601: Y 82 vs 81, Cr 240 vs 239;
+/// matriks eksak Cr 237,5 — tabel integer standar sendiri ~2,5 dari
+/// eksak di warna ini). Pada frame nyata (paritas `ClipVid`) Y tetap
+/// 0,04–0,08 dan Cb/Cr 0,13–0,37, jauh di bawah 0,5. Pada pola acak,
+/// Cb/Cr hanya dicek tetap dalam limited range.
+/// Hanya di non-NEON: di aarch64 jalur `accelerated` adalah asm NEON,
+/// bukan yuvutils.
+#[test]
+#[cfg(not(target_feature = "neon"))]
+fn yuv_yuvutils_matches_base_within_tolerance() {
+    use crate::pix_fmt::fill_yuv420_from_rgba_pixmap_accelerated;
+    let solids = [
+        TestImage::with_solid_color(8, 8, 255, 0, 0, 255),
+        TestImage::with_solid_color(16, 16, 0, 255, 0, 255),
+        TestImage::with_solid_color(16, 16, 0, 0, 255, 255),
+        TestImage::with_solid_color(16, 16, 255, 255, 255, 255),
+        TestImage::with_solid_color(16, 16, 0, 0, 0, 255),
+        TestImage::with_solid_color(32, 24, 128, 128, 128, 255),
+        TestImage::with_solid_color(32, 24, 200, 30, 90, 255),
+    ];
+    for matrix in MATRICES {
+        for test_image in solids
+            .iter()
+            .chain([TestImage::random(32, 24), TestImage::random(64, 48)].iter())
+        {
+            let TestImage {
+                width,
+                height,
+                rgba_pixels,
+                ..
+            } = test_image;
+
+            let mut y_base = vec![0u8; (width * height) as usize];
+            let mut cb_base = vec![0u8; (width * height / 4) as usize];
+            let mut cr_base = vec![0u8; (width * height / 4) as usize];
+            let mut y_simd = y_base.clone();
+            let mut cb_simd = cb_base.clone();
+            let mut cr_simd = cr_base.clone();
+
+            unsafe {
+                fill_yuv420_from_rgba_pixmap_base(
+                    matrix,
+                    *width,
+                    *height,
+                    *width,
+                    width / 2,
+                    width / 2,
+                    rgba_pixels,
+                    y_base.as_mut_ptr(),
+                    cb_base.as_mut_ptr(),
+                    cr_base.as_mut_ptr(),
+                );
+                fill_yuv420_from_rgba_pixmap_accelerated(
+                    matrix,
+                    *width,
+                    *height,
+                    *width,
+                    width / 2,
+                    width / 2,
+                    rgba_pixels,
+                    y_simd.as_mut_ptr(),
+                    cb_simd.as_mut_ptr(),
+                    cr_simd.as_mut_ptr(),
+                );
+            }
+
+            // Y: per-piksel di kedua jalur. Ambang 1,5 (bukan 0,5):
+            // bobot integer skalar vs matriks eksak 15-bit yuvutils
+            // bisa berselisih 1 LSB pada warna jenuh — contoh merah
+            // murni BT.601: skalar Y=82 ((66*255+128)>>8), eksak
+            // 81,48 → 81. Pada frame nyata (paritas ClipVid) Y tetap
+            // 0,04–0,08, jauh di bawah 0,5.
+            let dy = mean_abs_diff(&y_base, &y_simd);
+            assert!(
+                dy < 1.5,
+                "{matrix:?} Y mean|diff| {dy:.4} >= 1,5 ({width}x{height})"
+            );
+            // Cb/Cr: ambang 1,5 juga untuk warna solid — tabel integer
+            // 8-bit skalar vs matriks eksak 15-bit yuvutils berselisih
+            // 1 LSB pada warna jenuh (merah murni BT.601: Cr skalar
+            // 240 vs yuvutils 239; matriks eksak 237,5 — tabel integer
+            // standar sendiri ~2,5 dari eksak di warna ini, jadi
+            // selisih 1 antar-kedua-jalur adalah pembulatan, bukan
+            // matriks/range yang salah). Pada pola acak, Cb/Cr hanya
+            // dicek tetap dalam limited range (Y 16..=235,
+            // Cb/Cr 16..=240 — sampling 2x2 vs kiri-atas memang
+            // berbeda di noise).
+            let is_solid = solids
+                .iter()
+                .any(|s| s.width == *width && s.height == *height && s.rgba_pixels == *rgba_pixels);
+            for (plane, a, b) in [("Cb", &cb_base, &cb_simd), ("Cr", &cr_base, &cr_simd)] {
+                if is_solid {
+                    let d = mean_abs_diff(a, b);
+                    assert!(
+                        d < 1.5,
+                        "{matrix:?} {plane} mean|diff| {d:.4} >= 1,5 ({width}x{height})"
+                    );
+                } else {
+                    assert!(
+                        b.iter().all(|v| (16..=240).contains(v)),
+                        "{matrix:?} {plane} keluar limited range pada pola acak"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Dimensi ganjil tidak bisa masuk yuvutils-rs (yuv420 butuh genap):
+/// jalur `accelerated` harus fallback ke skalar dan tetap benar.
+#[test]
+#[cfg(not(target_feature = "neon"))]
+fn yuv_yuvutils_falls_back_on_odd_dimensions() {
+    use crate::pix_fmt::fill_yuv420_from_rgba_pixmap_accelerated;
+    let test_image = TestImage::random(13, 11);
+    let TestImage {
+        width,
+        height,
+        rgba_pixels,
+        ..
+    } = test_image;
+    // Panjang plane persis seperti konverter (baris terakhir tanpa padding).
+    let y_len = ((height - 1) * width + width) as usize;
+    let (cw, ch) = ((width + 1) / 2, (height + 1) / 2);
+    let c_len = ((ch - 1) * (width / 2 + 1) + cw) as usize;
+    let mut y_base = vec![0u8; y_len];
+    let mut cb_base = vec![0u8; c_len];
+    let mut cr_base = vec![0u8; c_len];
+    let mut y_simd = y_base.clone();
+    let mut cb_simd = cb_base.clone();
+    let mut cr_simd = cr_base.clone();
+    unsafe {
+        fill_yuv420_from_rgba_pixmap_base(
+            YuvMatrix::Bt709,
+            width,
+            height,
+            width,
+            width / 2 + 1,
+            width / 2 + 1,
+            &rgba_pixels,
+            y_base.as_mut_ptr(),
+            cb_base.as_mut_ptr(),
+            cr_base.as_mut_ptr(),
+        );
+        fill_yuv420_from_rgba_pixmap_accelerated(
+            YuvMatrix::Bt709,
+            width,
+            height,
+            width,
+            width / 2 + 1,
+            width / 2 + 1,
+            &rgba_pixels,
+            y_simd.as_mut_ptr(),
+            cb_simd.as_mut_ptr(),
+            cr_simd.as_mut_ptr(),
+        );
+    }
+    assert_eq!(y_base, y_simd, "Y fallback ganjil berbeda");
+    assert_eq!(cb_base, cb_simd, "Cb fallback ganjil berbeda");
+    assert_eq!(cr_base, cr_simd, "Cr fallback ganjil berbeda");
+}
