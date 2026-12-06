@@ -304,6 +304,109 @@ pub unsafe fn fill_yuv420_from_rgba_pixmap_accelerated(
     }
 }
 
+/// RGBA→YUV420 lewat yuvutils-rs (`ClipVid` §8.5): BT.709/BT.601 limited
+/// range dengan runtime SIMD dispatch (AVX2/SSE4.1 di `x86_64`, NEON di
+/// aarch64 — `YuvConversionMode::Professional` (presisi 15-bit,
+/// fitur `professional_mode`; `Balanced` 13-bit menyimpang ~0,3 di Y
+/// vs bobot integer standar dan gagal gerbang frame 0,5 — lihat
+/// tes paritas `yuv_simd_parity`). JANGAN
+/// menyalin contoh BT.601 dari README pustaka: matriks diambil dari
+/// `YuvMatrix` pemanggil, dan range SELALU limited (stream di-tag
+/// dengan matriks ini — full range akan menghancurkan shadow).
+///
+/// yuvutils-rs mem-panic bila ukuran plane/stride tidak valid, jadi
+/// semua prasyarat dicek dulu di sini; bila ada yang tidak cocok
+/// (dimensi ganjil — yuv420 butuh genap — stride lebih kecil dari
+/// lebar, atau error konversi), fallback ke konverter skalar
+/// `fill_yuv420_from_rgba_pixmap_base` — frame tidak pernah hilang
+/// karena pustaka. Jalur NEON (aarch64) tidak disentuh: asm NEON
+/// di atas tetap dipakai di sana.
+///
+/// PENTING — panjang plane: yuvutils-rs mengiterasi plane dengan
+/// `chunks_exact(stride)` / `chunks_exact(stride * 2)`, jadi slice
+/// yang diserahkan HARUS sepanjang penuh `linesize * rows`
+/// (Y) / `linesize * rows / 2` (chroma). Slice sepanjang gaya
+/// `FFmpeg` `(rows - 1) * linesize + columns` kehilangan 8 byte
+/// terakhir dan membuat yuvutils-rs DIAM-DIAM melewatkan pasangan
+/// baris terakhir (Y baris 1918-1919 + baris chroma terakhir jadi
+/// nol). Pointer di sini datang dari `AVFrame` `FFmpeg`
+/// (`av_frame_get_buffer` mengalokasikan `linesize * height` penuh
+/// per plane), jadi prasyarat ini terpenuhi di semua pemanggil
+/// produksi; pemanggil tes harus mengalokasikan sepanjang penuh juga.
+#[cfg(not(target_feature = "neon"))]
+fn yuvutils_convert(
+    matrix: YuvMatrix,
+    width: i32,
+    height: i32,
+    y_linesize: i32,
+    cb_linesize: i32,
+    cr_linesize: i32,
+    rgba_pixels: &[u8],
+    y_pixels_destination: *mut u8,
+    cb_pixels_destination: *mut u8,
+    cr_pixels_destination: *mut u8,
+) -> bool {
+    use yuvutils_rs::{
+        BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
+        rgba_to_yuv420,
+    };
+
+    if width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0 {
+        return false;
+    }
+    let (width, height) = (width as usize, height as usize);
+    let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+    let (y_linesize, cb_linesize, cr_linesize) = (
+        y_linesize as usize,
+        cb_linesize as usize,
+        cr_linesize as usize,
+    );
+    // Stride harus muat lebar plane-nya, kalau tidak yuvutils-rs panic.
+    if y_linesize < width || cb_linesize < chroma_width || cr_linesize < chroma_width {
+        return false;
+    }
+    // Panjang PENUH per baris (lihat catatan di atas): yuvutils-rs
+    // butuh `linesize * rows`, bukan panjang gaya FFmpeg.
+    let y_len = y_linesize * height;
+    let c_len = cb_linesize * chroma_height;
+    debug_assert_eq!(c_len, cr_linesize * chroma_height);
+    if rgba_pixels.len() < width * height * 4 {
+        return false;
+    }
+    // SAFETY: panjang slice dihitung dari linesize + dimensi yang sudah
+    // divalidasi di atas; pointer datang dari AVFrame yang masih hidup
+    // selama pemanggilan (kontrak `fill_yuv420_from_rgba_pixmap`) dan
+    // buffer-nya sepanjang `linesize * rows` (alokasi FFmpeg).
+    unsafe {
+        let y_plane = std::slice::from_raw_parts_mut(y_pixels_destination, y_len);
+        let cb_plane = std::slice::from_raw_parts_mut(cb_pixels_destination, c_len);
+        let cr_plane = std::slice::from_raw_parts_mut(cr_pixels_destination, c_len);
+        let mut image = YuvPlanarImageMut {
+            y_plane: BufferStoreMut::Borrowed(y_plane),
+            y_stride: y_linesize as u32,
+            u_plane: BufferStoreMut::Borrowed(cb_plane),
+            u_stride: cb_linesize as u32,
+            v_plane: BufferStoreMut::Borrowed(cr_plane),
+            v_stride: cr_linesize as u32,
+            width: width as u32,
+            height: height as u32,
+        };
+        let matrix = match matrix {
+            YuvMatrix::Bt709 => YuvStandardMatrix::Bt709,
+            YuvMatrix::Bt601 => YuvStandardMatrix::Bt601,
+        };
+        rgba_to_yuv420(
+            &mut image,
+            rgba_pixels,
+            (width * 4) as u32,
+            YuvRange::Limited,
+            matrix,
+            YuvConversionMode::Professional,
+        )
+        .is_ok()
+    }
+}
+
 #[cfg(not(target_feature = "neon"))]
 pub unsafe fn fill_yuv420_from_rgba_pixmap_accelerated(
     matrix: YuvMatrix,
@@ -317,6 +420,20 @@ pub unsafe fn fill_yuv420_from_rgba_pixmap_accelerated(
     cb_pixels_destination: *mut u8,
     cr_pixels_destination: *mut u8,
 ) {
+    if yuvutils_convert(
+        matrix,
+        width,
+        height,
+        y_linesize,
+        cb_linesize,
+        cr_linesize,
+        rgba_pixels,
+        y_pixels_destination,
+        cb_pixels_destination,
+        cr_pixels_destination,
+    ) {
+        return;
+    }
     fill_yuv420_from_rgba_pixmap_base(
         matrix,
         width,
