@@ -50,7 +50,17 @@ pub struct LimiterOptions {
 impl Default for LimiterOptions {
     fn default() -> Self {
         Self {
-            ceiling_db: -1.,
+            // Ceiling DITURUNKAN -1.0 -> -3.5 -> -4.5 dBFS (6 Des 2026, v3 Freestyle):
+            // TP pasca-encode AAC v2 +1,18 dBTP (batas -1,0) — AAC menambah
+            // ~+2,0 dB di atas TP pra-encode; ceiling -1,0 tidak cukup.
+            // Uji -3,5: pra-encode TP -3,0 tapi pasca-encode AAC masih
+            // -0,71 dBTP (AAC +2,29 dB; puncak pindah ke gunshot #6) —
+            // MASIH di atas batas -1,0. -4,5 memberi pra-encode ~-4,0 dan
+            // pasca-encode ~-1,7 (margin ~0,7 dB). Voice (maks ~-9,7 dB)
+            // tidak tersentuh limiter; hanya puncak gunshot yang dijepit.
+            // Perubahan default library — berlaku untuk semua klip
+            // (standar kampanye TP <= -1,0 dBTP).
+            ceiling_db: -4.5,
             lookahead_ms: 5.,
             release_ms: 80.,
         }
