@@ -44,6 +44,17 @@ fframes_three_d = { workspace = true, optional = true }
 # these are renderer/encoder specific dependnecies
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 svgr = { workspace = true, optional = true }
+# yuvutils-rs (ClipVid §8.5, Minggu 5-B): RGBA→YUV420 dengan runtime SIMD
+# dispatch (AVX2/SSE4.1 di x86_64, NEON di aarch64) — menggantikan konversi
+# skalar `fill_yuv420_from_rgba_pixmap_base` di renderer/pix_fmt.rs pada
+# jalur non-NEON. Dipakai dengan BT.709/BT.601 + limited range saja
+# (JANGAN contoh BT.601 dari README pustaka — matriks mengikuti
+# `YuvMatrix` pemanggil). Fitur `professional_mode` WAJIB (mode
+# Professional 15-bit — Balanced 13-bit gagal gerbang frame 0,5).
+# Default features = avx + sse + rdm.
+# Lisensi BSD-3-Clause OR Apache-2.0; tanpa dependensi wajib selain
+# num-traits (MIT OR Apache-2.0) — keduanya di allowlist cargo-deny.
+yuvutils-rs = { version = "0.8", features = ["professional_mode"] }
 rayon = "1.5.1"
 colored = "2"
 futures = "0.3.24"
